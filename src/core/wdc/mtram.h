@@ -9,8 +9,8 @@
  * 2 KB blocks, mapped into the 6502's 32 slots through one of 16 task maps
  * and driven by its register window $FF00-$FF7F in the I/O page. Modelled
  * after its firmware built with SRAM_PHI2_SYNC, SRAM_RESET_DETECT=RESB,
- * SRAM_ONEWIRE and the legacy knock protocol, on a board whose VIA is decoded
- * to $FFD0-$FFDF.
+ * SRAM_ONEWIRE, SRAM_I2C with no device on the bus and the legacy knock
+ * protocol, on a board whose VIA is decoded to $FFD0-$FFDF.
  * Blocks 0-31 are sram[], so the identity map is the plain machine, and the
  * window's bytes are block 31's.
  */
@@ -54,12 +54,14 @@
 #define MTRAM_REG_DS_ROM 0xFF34
 #define MTRAM_DS_MAX 4
 #define MTRAM_DS_TEMP_NONE 0x8000
-/* The bus mailbox: the line byte by byte for a program. An OW_OP_* written to
- * XFER_CTRL runs with FLAGS, TXLEN, RXLEN and BUF, then STATUS is written and
- * XFER_CTRL reads 0. */
+/* The bus mailbox: the 1-Wire line or the I2C bus byte by byte for a
+ * program. An OW_OP_* written to XFER_CTRL runs with FLAGS, TXLEN, RXLEN and
+ * BUF, an I2C_OP_* with ADDR, TXLEN, RXLEN and BUF, then STATUS is written
+ * and XFER_CTRL reads 0. */
 #define MTRAM_REG_XFER_CTRL 0xFF54
 #define MTRAM_REG_XFER_STATUS 0xFF55
 #define MTRAM_REG_XFER_FLAGS 0xFF56
+#define MTRAM_REG_XFER_ADDR 0xFF57
 #define MTRAM_REG_XFER_TXLEN 0xFF58
 #define MTRAM_REG_XFER_RXLEN 0xFF59
 #define MTRAM_REG_XFER_BUF 0xFF5A
@@ -71,6 +73,12 @@
 #define MTRAM_OW_ST_END 0x02
 #define MTRAM_XFER_ST_BADOP 0x40
 #define MTRAM_OW_FLAG_NORESET 0x01
+#define MTRAM_I2C_OP_100K 0x10
+#define MTRAM_I2C_OP_400K 0x11
+#define MTRAM_I2C_ST_ADDR_NACK 0x01
+#define MTRAM_I2C_ST_DATA_NACK 0x02
+#define MTRAM_I2C_ST_TIMEOUT 0x04
+#define MTRAM_I2C_ST_ABORT 0x08
 /* DS18B20 a session can put on the line, and the range they measure. */
 #define MTRAM_OW_DEVICES 8
 #define MTRAM_DS_TEMP_MIN_C -55.0
@@ -96,6 +104,7 @@
 #define MTRAM_INFO_A_TEMP 0x10
 #define MTRAM_INFO_A_SPARSE 0x40
 #define MTRAM_INFO_A_ONEWIRE 0x80
+#define MTRAM_INFO_B_I2C 0x08
 #define MTRAM_INFO_B_EMULATOR 0x80
 /* "mtR", which open bus cannot read as. */
 #define MTRAM_REG_SIGNATURE 0xFF7D
@@ -149,9 +158,11 @@ const uint8_t *mtram_dbg_block(uint8_t block);
  * mailbox search's place and the results the job publishes when it ends. */
 #define MTRAM_OW_SST_SIZE (MTRAM_OW_DEVICES * 20 + 8 + 8 + 1 + 1 + 10 * MTRAM_DS_MAX + \
                            2 + MTRAM_XFER_BUF_MAX)
+/* The I2C transaction: whether there is one, the cycle it ends, its STATUS. */
+#define MTRAM_I2C_SST_SIZE (1 + 4 + 1)
 #define MTRAM_SST_SIZE ((MTRAM_BLOCKS - MTRAM_SLOTS) * MTRAM_BLOCK_SIZE + MTRAM_SLOTS + \
                       MTRAM_TASKS * MTRAM_SLOTS + 6 + 8 + 3 + MTRAM_QUEUE_LEN * 7 +   \
-                      MTRAM_OW_SST_SIZE)
+                      MTRAM_OW_SST_SIZE + MTRAM_I2C_SST_SIZE)
 void mtram_sst_save(sst_cursor_t *c, unsigned flags);
 bool mtram_sst_load(sst_cursor_t *c, unsigned flags);
 extern const sst_table_t mtram_sst;

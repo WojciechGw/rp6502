@@ -123,7 +123,7 @@ static void mtram_signature_write(void)
     sram[MTRAM_REG_INFO_DATE + 1] = mtram_build_month();
     sram[MTRAM_REG_INFO_DATE + 2] =
         (uint8_t)((d[4] == ' ' ? 0 : (d[4] - '0') * 10) + (d[5] - '0'));
-    sram[MTRAM_REG_INFO_OPT_B] = MTRAM_INFO_B_EMULATOR;
+    sram[MTRAM_REG_INFO_OPT_B] = MTRAM_INFO_B_EMULATOR | MTRAM_INFO_B_I2C;
     sram[MTRAM_REG_INFO_OPT_A] = MTRAM_INFO_A_PHI2_SYNC | MTRAM_INFO_A_SYNC_BYP |
                                  MTRAM_INFO_A_RESB | MTRAM_INFO_A_TEMP |
                                  MTRAM_INFO_A_SPARSE | MTRAM_INFO_A_ONEWIRE;
@@ -658,6 +658,56 @@ static void mtram_ow_power_on(void)
         mtram_ds_power_on(&mtram_ds[i]);
 }
 
+/* The I2C bus of SRAM_I2C with no device on it. The module's controller sends
+ * START and the address, hears no ACK on the ninth clock and sends STOP, so
+ * an I2C_OP_* ends in I2C_ST_ADDR_NACK after those 11 bit times, BUF
+ * untouched. With nothing to send or read nothing goes on the bus, and 0
+ * comes after MTRAM_OW_BADOP_US. The mailbox is one: an operation written
+ * while either bus has it, or a 1-Wire one waits for the line, is not taken,
+ * and the one that has it clears XFER_CTRL. A DS18B20 measurement holds only
+ * the 1-Wire line, so I2C never waits for it. */
+
+#define MTRAM_I2C_NACK_100K_US 110u
+#define MTRAM_I2C_NACK_400K_US 28u
+
+typedef struct
+{
+    bool busy;
+    uint32_t due;
+    uint8_t status;
+} mtram_i2c_t;
+static mtram_i2c_t mtram_i2c;
+
+static void mtram_i2c_finish(void)
+{
+    sram[MTRAM_REG_XFER_STATUS] = mtram_i2c.status;
+    sram[MTRAM_REG_XFER_CTRL] = 0;
+    mtram_i2c.busy = false;
+}
+
+/* XFER_CTRL: I2C's operations here, the rest to the 1-Wire line. */
+static void mtram_xfer_request(uint8_t data)
+{
+    if (!data || mtram_i2c.busy)
+        return;
+    if (data != MTRAM_I2C_OP_100K && data != MTRAM_I2C_OP_400K)
+    {
+        mtram_ow_mb_request(data);
+        return;
+    }
+    if (mtram_ow.job == MTRAM_OW_JOB_MB || mtram_ow.mb_waiting)
+        return;
+    uint32_t us = MTRAM_OW_BADOP_US;
+    mtram_i2c.status = 0;
+    if (sram[MTRAM_REG_XFER_TXLEN] || sram[MTRAM_REG_XFER_RXLEN])
+    {
+        us = data == MTRAM_I2C_OP_400K ? MTRAM_I2C_NACK_400K_US : MTRAM_I2C_NACK_100K_US;
+        mtram_i2c.status = MTRAM_I2C_ST_ADDR_NACK;
+    }
+    mtram_i2c.busy = true;
+    mtram_i2c.due = mtram_cycle + mtram_ow_cycles(us);
+}
+
 static void mtram_knock_feed(uint8_t data)
 {
     if (mtram_knock_pos < sizeof mtram_knock_prefix)
@@ -712,7 +762,7 @@ static void mtram_control(uint16_t addr, uint8_t data)
     }
     if (addr == MTRAM_REG_XFER_CTRL)
     {
-        mtram_ow_mb_request(data);
+        mtram_xfer_request(data);
         return;
     }
     if (!mtram_gate)
@@ -789,6 +839,7 @@ void mtram_init_memory(bool random, uint8_t value, uint32_t seed)
     mtram_edit_task = 0;
     mtram_knock_pos = 0;
     mtram_ow_power_on();
+    memset(&mtram_i2c, 0, sizeof mtram_i2c);
     sram[MTRAM_REG_RESETS] = mtram_resets;
     mtram_publish_temperature();
     mtram_temp_cycle = mtram_cycle;
@@ -813,6 +864,8 @@ void mtram_tick(uint16_t addr, bool read, uint8_t *data)
         mtram_queue_pop();
     if (mtram_ow.job && (int32_t)(mtram_cycle - mtram_ow.due) >= 0)
         mtram_ow_finish();
+    if (mtram_i2c.busy && (int32_t)(mtram_cycle - mtram_i2c.due) >= 0)
+        mtram_i2c_finish();
 }
 
 uint8_t *mtram_view(uint16_t addr)
@@ -930,6 +983,9 @@ void mtram_sst_save(sst_cursor_t *c, unsigned flags)
     sst_put_u8(c, mtram_ow.mb_status);
     sst_put_u8(c, mtram_ow.mb_len);
     sst_put(c, mtram_ow.mb_buf, sizeof mtram_ow.mb_buf);
+    sst_put_bool(c, mtram_i2c.busy);
+    sst_put_u32(c, mtram_i2c.due);
+    sst_put_u8(c, mtram_i2c.status);
 }
 
 /* The devices' line state and the line's job. Which devices are on the line
@@ -985,6 +1041,7 @@ bool mtram_sst_load(sst_cursor_t *c, unsigned flags)
     mtram_event_t queue[MTRAM_QUEUE_LEN];
     mtram_ds_t ds[MTRAM_OW_DEVICES];
     mtram_ow_t ow;
+    mtram_i2c_t i2c;
     sst_get(c, mtram_ext, sizeof mtram_ext);
     sst_get(c, active_map, sizeof active_map);
     sst_get(c, task_map, sizeof task_map);
@@ -1005,6 +1062,9 @@ bool mtram_sst_load(sst_cursor_t *c, unsigned flags)
         queue[i].data = sst_get_u8(c);
     }
     bool ow_valid = mtram_ow_sst_load(c, ds, &ow);
+    i2c.busy = sst_get_bool(c);
+    i2c.due = sst_get_u32(c);
+    i2c.status = sst_get_u8(c);
     if (!sst_ok(c) || !ow_valid || !mtram_map_valid(active_map) ||
         active_task >= MTRAM_TASKS || edit_task >= MTRAM_TASKS ||
         knock_pos > sizeof mtram_knock_prefix || queue_count > MTRAM_QUEUE_LEN)
@@ -1033,11 +1093,12 @@ bool mtram_sst_load(sst_cursor_t *c, unsigned flags)
     memcpy(mtram_queue, queue, sizeof mtram_queue);
     memcpy(mtram_ds, ds, sizeof mtram_ds);
     mtram_ow = ow;
+    mtram_i2c = i2c;
     return true;
 }
 
 #define MTRAM_SST(X)                                                        \
-    X(FN, mtram_sst_save, mtram_sst_load, MTRAM_SST_SIZE, 4)                \
+    X(FN, mtram_sst_save, mtram_sst_load, MTRAM_SST_SIZE, 5)                \
     X(IN_FN, mtram_ext)                                                     \
     X(IN_FN, mtram_active_map)                                              \
     X(IN_FN, mtram_task_map)                                                \
@@ -1054,6 +1115,7 @@ bool mtram_sst_load(sst_cursor_t *c, unsigned flags)
     X(IN_FN, mtram_queue_count)                                             \
     X(IN_FN, mtram_ds)                                                      \
     X(IN_FN, mtram_ow)                                                      \
+    X(IN_FN, mtram_i2c)                                                     \
     X(SKIP, mtram_slot, "the load rebuilds it from the active map")         \
     X(SKIP, mtram_on, "a session's mtRAM setting")                          \
     X(SKIP, mtram_temp, "a session's mtRAM setting")                        \

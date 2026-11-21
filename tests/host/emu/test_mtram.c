@@ -290,7 +290,7 @@ UTEST(mtram, the_info_block_says_what_answers)
     ASSERT_EQ(rd(MTRAM_REG_INFO_VREG), 0);
     ASSERT_EQ(rd(MTRAM_REG_INFO_SETTLE), 0xFF);
     ASSERT_EQ(rd(MTRAM_REG_INFO_GUARD), 0xFF);
-    ASSERT_EQ(rd(MTRAM_REG_INFO_OPT_B), MTRAM_INFO_B_EMULATOR);
+    ASSERT_EQ(rd(MTRAM_REG_INFO_OPT_B), MTRAM_INFO_B_EMULATOR | MTRAM_INFO_B_I2C);
     ASSERT_EQ(rd(MTRAM_REG_INFO_OPT_A), 0xD7);
     uint8_t month = rd(MTRAM_REG_INFO_DATE + 1);
     uint8_t day = rd(MTRAM_REG_INFO_DATE + 2);
@@ -739,6 +739,91 @@ UTEST(mtram, the_mailbox_and_a_measurement_share_the_line)
     ASSERT_EQ(rd(MTRAM_REG_DS_CTRL), 1);
     ASSERT_TRUE(ow_wait(MTRAM_REG_DS_CTRL) > 0);
     ASSERT_EQ(rd(MTRAM_REG_DS_COUNT), 1);
+}
+
+/* The I2C bus, with no device on it. */
+
+/* STATUS of a transaction, or 0xEE if it never ended; took its cycles. */
+static uint8_t i2c_op(uint8_t op, unsigned n_tx, unsigned n_rx, unsigned *took)
+{
+    wr(MTRAM_REG_XFER_ADDR, 0x3C);
+    wr(MTRAM_REG_XFER_TXLEN, (uint8_t)n_tx);
+    wr(MTRAM_REG_XFER_RXLEN, (uint8_t)n_rx);
+    wr(MTRAM_REG_XFER_CTRL, op);
+    *took = ow_wait(MTRAM_REG_XFER_CTRL);
+    return *took ? rd(MTRAM_REG_XFER_STATUS) : 0xEE;
+}
+
+UTEST(mtram, no_device_answers_on_i2c)
+{
+    unsigned took;
+    ow_fresh(0, NULL);
+    wr(MTRAM_REG_XFER_BUF, 0x5A);
+    /* START, the address and its ninth clock, STOP: 11 bits. */
+    ASSERT_EQ(i2c_op(MTRAM_I2C_OP_100K, 0, 1, &took), MTRAM_I2C_ST_ADDR_NACK);
+    ASSERT_TRUE(took >= 105 && took < 115);
+    ASSERT_EQ(i2c_op(MTRAM_I2C_OP_400K, 1, 2, &took), MTRAM_I2C_ST_ADDR_NACK);
+    ASSERT_TRUE(took >= 25 && took < 33);
+    ASSERT_EQ(rd(MTRAM_REG_XFER_BUF), 0x5A);
+    /* Nothing to send or read: nothing on the bus, and 0. */
+    wr(MTRAM_REG_XFER_STATUS, 0xFF);
+    ASSERT_EQ(i2c_op(MTRAM_I2C_OP_100K, 0, 0, &took), 0);
+    ASSERT_TRUE(took >= 95 && took < 105);
+}
+
+UTEST(mtram, i2c_shares_the_mailbox_but_not_the_line)
+{
+    const double t[] = {20};
+    unsigned took;
+    ow_fresh(1, t);
+    /* A measurement holds only the 1-Wire line. */
+    wr(MTRAM_REG_DS_CTRL, 1);
+    ASSERT_EQ(i2c_op(MTRAM_I2C_OP_400K, 0, 1, &took), MTRAM_I2C_ST_ADDR_NACK);
+    ASSERT_TRUE(took > 0 && took < 40);
+    ASSERT_EQ(rd(MTRAM_REG_DS_CTRL), 1);
+
+    /* A 1-Wire operation waiting for the line has the mailbox: an I2C one
+     * written over it is not taken, and the search clears CTRL. */
+    wr(MTRAM_REG_XFER_CTRL, MTRAM_OW_OP_FIRST);
+    wr(MTRAM_REG_XFER_CTRL, MTRAM_I2C_OP_400K);
+    ASSERT_TRUE(ow_wait(MTRAM_REG_XFER_CTRL) > OW_CONVERT / 2);
+    ASSERT_EQ(rd(MTRAM_REG_XFER_STATUS), 0);
+    ASSERT_EQ(rd(MTRAM_REG_XFER_BUF), 0x28);
+    ASSERT_EQ(rd(MTRAM_REG_DS_CTRL), 0);
+
+    /* And the other way round. */
+    wr(MTRAM_REG_XFER_BUF, 0x00);
+    wr(MTRAM_REG_XFER_CTRL, MTRAM_I2C_OP_100K);
+    wr(MTRAM_REG_XFER_CTRL, MTRAM_OW_OP_FIRST);
+    took = ow_wait(MTRAM_REG_XFER_CTRL);
+    ASSERT_TRUE(took > 100 && took < 115);
+    ASSERT_EQ(rd(MTRAM_REG_XFER_STATUS), MTRAM_I2C_ST_ADDR_NACK);
+    ASSERT_EQ(rd(MTRAM_REG_XFER_BUF), 0x00);
+
+    /* An operation neither bus has is still refused. */
+    ASSERT_EQ(mb_op(4), MTRAM_XFER_ST_BADOP);
+}
+
+UTEST(mtram, a_savestate_carries_an_i2c_transaction)
+{
+    static uint8_t blob[MTRAM_SST_SIZE];
+    ow_fresh(0, NULL);
+    wr(MTRAM_REG_XFER_TXLEN, 0);
+    wr(MTRAM_REG_XFER_RXLEN, 1);
+    wr(MTRAM_REG_XFER_CTRL, MTRAM_I2C_OP_100K);
+    idle(50);
+    sst_cursor_t c = {blob, blob + sizeof blob, false};
+    mtram_sst_save(&c, 0);
+    ASSERT_TRUE(sst_ok(&c));
+    ASSERT_TRUE(c.at == c.end);
+
+    ow_fresh(0, NULL);
+    c = (sst_cursor_t){blob, blob + sizeof blob, false};
+    ASSERT_TRUE(mtram_sst_load(&c, 0));
+    sram[MTRAM_REG_XFER_CTRL] = MTRAM_I2C_OP_100K;
+    unsigned took = ow_wait(MTRAM_REG_XFER_CTRL);
+    ASSERT_TRUE(took > 50 && took < 65);
+    ASSERT_EQ(rd(MTRAM_REG_XFER_STATUS), MTRAM_I2C_ST_ADDR_NACK);
 }
 
 UTEST(mtram, a_savestate_carries_a_measurement)
