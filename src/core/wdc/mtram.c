@@ -8,6 +8,7 @@
 
 #include "core/wdc/mtram.h"
 #include "core/sys/random.h"
+#include "core/wdc/oled_render.h"
 #include "core/wdc/phi2.h"
 #include "core/wdc/sram.h"
 #include <string.h>
@@ -123,7 +124,7 @@ static void mtram_signature_write(void)
     sram[MTRAM_REG_INFO_DATE + 1] = mtram_build_month();
     sram[MTRAM_REG_INFO_DATE + 2] =
         (uint8_t)((d[4] == ' ' ? 0 : (d[4] - '0') * 10) + (d[5] - '0'));
-    sram[MTRAM_REG_INFO_OPT_B] = MTRAM_INFO_B_EMULATOR | MTRAM_INFO_B_I2C;
+    sram[MTRAM_REG_INFO_OPT_B] = MTRAM_INFO_B_EMULATOR | MTRAM_INFO_B_I2C | MTRAM_INFO_B_OLED;
     sram[MTRAM_REG_INFO_OPT_A] = MTRAM_INFO_A_PHI2_SYNC | MTRAM_INFO_A_SYNC_BYP |
                                  MTRAM_INFO_A_RESB | MTRAM_INFO_A_TEMP |
                                  MTRAM_INFO_A_SPARSE | MTRAM_INFO_A_ONEWIRE;
@@ -685,18 +686,27 @@ static void mtram_i2c_finish(void)
     mtram_i2c.busy = false;
 }
 
-/* XFER_CTRL: I2C's operations here, the rest to the 1-Wire line. */
+static void mtram_oled_request(uint8_t op);
+
+/* XFER_CTRL: I2C's and the OLED service's operations here, the rest to the
+ * 1-Wire line. */
 static void mtram_xfer_request(uint8_t data)
 {
     if (!data || mtram_i2c.busy)
         return;
-    if (data != MTRAM_I2C_OP_100K && data != MTRAM_I2C_OP_400K)
+    bool oled = data == MTRAM_OLED_OP_OPEN || data == MTRAM_OLED_OP_CLOSE;
+    if (data != MTRAM_I2C_OP_100K && data != MTRAM_I2C_OP_400K && !oled)
     {
         mtram_ow_mb_request(data);
         return;
     }
     if (mtram_ow.job == MTRAM_OW_JOB_MB || mtram_ow.mb_waiting)
         return;
+    if (oled)
+    {
+        mtram_oled_request(data);
+        return;
+    }
     uint32_t us = MTRAM_OW_BADOP_US;
     mtram_i2c.status = 0;
     if (sram[MTRAM_REG_XFER_TXLEN] || sram[MTRAM_REG_XFER_RXLEN])
@@ -704,6 +714,216 @@ static void mtram_xfer_request(uint8_t data)
         us = data == MTRAM_I2C_OP_400K ? MTRAM_I2C_NACK_400K_US : MTRAM_I2C_NACK_100K_US;
         mtram_i2c.status = MTRAM_I2C_ST_ADDR_NACK;
     }
+    mtram_i2c.busy = true;
+    mtram_i2c.due = mtram_cycle + mtram_ow_cycles(us);
+}
+
+/* The OLED service of SRAM_OLED, and the SH1106 a session may put on the bus
+ * for it. As the module does, it reads the area in the 6502's memory every
+ * MTRAM_OLED_POLL_US, takes each record whose counter is even and new, steps
+ * the meters' averages, draws the widgets with oled_render.c, a copy of the
+ * module's, and sends what changed; then PARTS. Unlike the module it draws
+ * the whole picture at each poll, in the records' order, and sends it at
+ * once, a part counted for each half page that changed: the picture is the
+ * same but where widgets overlap. The display never fails, so STATUS stays
+ * 0, and no write is ever dropped, so DROPS does too. OPEN and CLOSE answer
+ * through the mailbox after the time their transactions take; a reset, and
+ * the knock '-', close the service with the display off, as on the module. */
+
+#define MTRAM_OLED_POLL_US 10000u
+#define MTRAM_OLED_OPEN_US 600u  /* the status byte, then 17 set-up commands */
+#define MTRAM_OLED_CLOSE_US 70u  /* $00 $AE */
+#define MTRAM_OLED_HALF (MTRAM_OLED_COLS / 2)
+
+typedef struct
+{
+    bool open;
+    uint8_t block[2]; /* the area's first block, and the one after it */
+    uint16_t off;     /* the area's offset in the first */
+    uint32_t poll_due;
+    uint16_t known;   /* records taken since OPEN */
+    uint8_t taken[MTRAM_OLED_WIDGETS];
+    uint8_t rec[MTRAM_OLED_WIDGETS][MTRAM_OLED_WIDGET_SIZE];
+    uint16_t vu[MTRAM_OLED_WIDGETS];
+    uint32_t vu_due[MTRAM_OLED_WIDGETS];
+    uint8_t pos[MTRAM_OLED_WIDGETS];
+    uint8_t parts;
+} mtram_oled_t;
+static mtram_oled_t mtram_oled;
+static bool mtram_oled_attached;
+static bool mtram_sh_on;
+static uint8_t mtram_sh_glass[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+
+void mtram_set_oled(bool on)
+{
+    mtram_oled_attached = on;
+}
+
+static const uint8_t mtram_oled_magic[4] = {'O', 'L', 'E', 'D'};
+
+/* Byte k of the area, across the end of its first block. */
+static uint8_t *mtram_oled_at(unsigned k)
+{
+    unsigned a = mtram_oled.off + k;
+    if (a < MTRAM_BLOCK_SIZE)
+        return &mtram_block(mtram_oled.block[0])[a];
+    return &mtram_block(mtram_oled.block[1])[a - MTRAM_BLOCK_SIZE];
+}
+
+static bool mtram_oled_area_ok(void)
+{
+    for (unsigned i = 0; i < sizeof mtram_oled_magic; i++)
+        if (*mtram_oled_at(i) != mtram_oled_magic[i])
+            return false;
+    return *mtram_oled_at(sizeof mtram_oled_magic) == MTRAM_OLED_VERSION;
+}
+
+static void mtram_oled_stop(void)
+{
+    mtram_oled.open = false;
+    mtram_sh_on = false;
+}
+
+static void mtram_oled_take(void)
+{
+    uint8_t stage[MTRAM_OLED_WIDGET_SIZE];
+    for (unsigned w = 0; w < MTRAM_OLED_WIDGETS; w++)
+    {
+        uint8_t gen = *mtram_oled_at(MTRAM_OLED_A_GEN + w);
+        if ((gen & 1u) || gen == mtram_oled.taken[w])
+            continue;
+        for (unsigned i = 0; i < MTRAM_OLED_WIDGET_SIZE; i++)
+            stage[i] = *mtram_oled_at(MTRAM_OLED_A_WIDGET + w * MTRAM_OLED_WIDGET_SIZE + i);
+        oled_normalize(stage);
+        uint16_t bit = (uint16_t)(1u << w);
+        uint8_t *r = mtram_oled.rec[w];
+        /* A record that becomes a meter starts its average at 0. */
+        if (stage[OLED_R_TYPE] == MTRAM_OLED_W_METER &&
+            (!(mtram_oled.known & bit) || r[OLED_R_TYPE] != MTRAM_OLED_W_METER))
+        {
+            mtram_oled.vu[w] = 0;
+            mtram_oled.pos[w] = 0;
+            mtram_oled.vu_due[w] = mtram_cycle + mtram_ow_cycles(stage[OLED_R_P1] * 1000u);
+        }
+        memcpy(r, stage, sizeof stage);
+        mtram_oled.taken[w] = gen;
+        mtram_oled.known |= bit;
+    }
+}
+
+/* Every p1 ms half the way to the level; p1 0 puts the needle there at once. */
+static void mtram_oled_meters(void)
+{
+    for (unsigned w = 0; w < MTRAM_OLED_WIDGETS; w++)
+    {
+        const uint8_t *r = mtram_oled.rec[w];
+        if (!(mtram_oled.known >> w & 1u) || r[OLED_R_TYPE] != MTRAM_OLED_W_METER)
+            continue;
+        uint16_t level = (uint16_t)(r[MTRAM_OLED_R_VALUE] | r[MTRAM_OLED_R_VALUE + 1] << 8);
+        uint16_t full = (uint16_t)(r[OLED_R_P2] | r[OLED_R_P3] << 8);
+        if (!r[OLED_R_P1])
+        {
+            mtram_oled.vu[w] = level;
+            mtram_oled.vu_due[w] = mtram_cycle;
+        }
+        else
+        {
+            uint32_t step = mtram_ow_cycles(r[OLED_R_P1] * 1000u);
+            while ((int32_t)(mtram_cycle - mtram_oled.vu_due[w]) >= 0)
+            {
+                mtram_oled.vu[w] = oled_vu_step(mtram_oled.vu[w], level);
+                mtram_oled.vu_due[w] += step;
+            }
+        }
+        mtram_oled.pos[w] = oled_vu_pos(mtram_oled.vu[w], full);
+    }
+}
+
+static void mtram_oled_poll(void)
+{
+    mtram_oled.poll_due = mtram_cycle + mtram_ow_cycles(MTRAM_OLED_POLL_US);
+    /* The memory is not the program's any more. */
+    if (!mtram_oled_area_ok())
+    {
+        mtram_oled_stop();
+        return;
+    }
+    mtram_oled_take();
+    mtram_oled_meters();
+    uint8_t fb[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    memset(fb, 0, sizeof fb);
+    for (unsigned w = 0; w < MTRAM_OLED_WIDGETS; w++)
+    {
+        const uint8_t *r = mtram_oled.rec[w];
+        oled_rect_t rect;
+        if (!(mtram_oled.known >> w & 1u) || !oled_rect(r, &rect))
+            continue;
+        for (unsigned p = 0; p < rect.pages; p++)
+            for (unsigned c = 0; c < rect.cols; c++)
+                fb[(rect.page + p) * MTRAM_OLED_COLS + rect.x + c] = oled_column(r, p, c);
+        if (r[OLED_R_TYPE] == MTRAM_OLED_W_METER)
+        {
+            oled_line_t line;
+            oled_line_start(&line, mtram_oled.pos[w]);
+            while (!oled_line_step(&line, fb, &rect, MTRAM_OLED_COLS))
+                ;
+        }
+    }
+    /* The parts that changed, and all of them before the display goes on. */
+    for (unsigned part = 0; part < MTRAM_OLED_PAGES * 2; part++)
+    {
+        unsigned at = part / 2 * MTRAM_OLED_COLS + part % 2 * MTRAM_OLED_HALF;
+        if (mtram_sh_on && !memcmp(&mtram_sh_glass[at], &fb[at], MTRAM_OLED_HALF))
+            continue;
+        memcpy(&mtram_sh_glass[at], &fb[at], MTRAM_OLED_HALF);
+        mtram_oled.parts++;
+    }
+    *mtram_oled_at(MTRAM_OLED_A_PARTS) = mtram_oled.parts;
+    mtram_sh_on = true;
+}
+
+/* OLED_OP_OPEN and OLED_OP_CLOSE: answered after their transactions, as the
+ * I2C operations are; the service starts drawing once OPEN has answered. */
+static void mtram_oled_request(uint8_t op)
+{
+    uint32_t us = MTRAM_OW_BADOP_US;
+    uint8_t st = 0;
+    if (op == MTRAM_OLED_OP_CLOSE)
+    {
+        if (mtram_oled.open)
+        {
+            us = MTRAM_OLED_CLOSE_US;
+            mtram_oled_stop();
+        }
+    }
+    else if (mtram_oled.open)
+        st = MTRAM_OLED_ST_BUSY;
+    else
+    {
+        mtram_oled.block[0] = sram[MTRAM_REG_XFER_BUF];
+        mtram_oled.block[1] = sram[MTRAM_REG_XFER_BUF + 1];
+        mtram_oled.off = (uint16_t)(sram[MTRAM_REG_XFER_BUF + 2] | sram[MTRAM_REG_XFER_BUF + 3] << 8);
+        if (mtram_oled.off >= MTRAM_BLOCK_SIZE || !mtram_oled_area_ok())
+            st = MTRAM_OLED_ST_AREA;
+        else if (!mtram_oled_attached || sram[MTRAM_REG_XFER_ADDR] != MTRAM_OLED_ADDR)
+        {
+            us = MTRAM_I2C_NACK_400K_US;
+            st = MTRAM_I2C_ST_ADDR_NACK;
+        }
+        else
+        {
+            us = MTRAM_OLED_OPEN_US;
+            mtram_oled.open = true;
+            mtram_oled.known = 0;
+            memset(mtram_oled.taken, 0xFF, sizeof mtram_oled.taken);
+            mtram_oled.parts = 0;
+            mtram_sh_on = false;
+            /* The module sends the 16 parts after its answer, about 26 ms,
+             * and only then turns the display on: here a poll after it. */
+            mtram_oled.poll_due = mtram_cycle + mtram_ow_cycles(us + MTRAM_OLED_POLL_US);
+        }
+    }
+    mtram_i2c.status = st;
     mtram_i2c.busy = true;
     mtram_i2c.due = mtram_cycle + mtram_ow_cycles(us);
 }
@@ -727,6 +947,7 @@ static void mtram_knock_feed(uint8_t data)
     case '-':
         mtram_reset_all_maps();
         mtram_gate = false;
+        mtram_oled_stop();
         break;
     case 'T':
     case 'C':
@@ -840,6 +1061,9 @@ void mtram_init_memory(bool random, uint8_t value, uint32_t seed)
     mtram_knock_pos = 0;
     mtram_ow_power_on();
     memset(&mtram_i2c, 0, sizeof mtram_i2c);
+    memset(&mtram_oled, 0, sizeof mtram_oled);
+    mtram_sh_on = false;
+    memset(mtram_sh_glass, 0, sizeof mtram_sh_glass);
     sram[MTRAM_REG_RESETS] = mtram_resets;
     mtram_publish_temperature();
     mtram_temp_cycle = mtram_cycle;
@@ -866,6 +1090,8 @@ void mtram_tick(uint16_t addr, bool read, uint8_t *data)
         mtram_ow_finish();
     if (mtram_i2c.busy && (int32_t)(mtram_cycle - mtram_i2c.due) >= 0)
         mtram_i2c_finish();
+    if (mtram_oled.open && (int32_t)(mtram_cycle - mtram_oled.poll_due) >= 0)
+        mtram_oled_poll();
 }
 
 uint8_t *mtram_view(uint16_t addr)
@@ -889,6 +1115,7 @@ void mtram_resb(bool low)
     mtram_active_task = 0;
     mtram_edit_task = 0;
     mtram_knock_pos = 0;
+    mtram_oled_stop();
     if (!mtram_on)
         return;
     sram[MTRAM_REG_RESETS] = ++mtram_resets;
@@ -934,6 +1161,12 @@ void mtram_dbg_get(mtram_dbg_t *out)
 const uint8_t *mtram_dbg_block(uint8_t block)
 {
     return mtram_block(block);
+}
+
+bool mtram_dbg_oled(uint8_t *glass)
+{
+    memcpy(glass, mtram_sh_glass, sizeof mtram_sh_glass);
+    return mtram_sh_on;
 }
 
 void mtram_sst_save(sst_cursor_t *c, unsigned flags)
@@ -986,6 +1219,46 @@ void mtram_sst_save(sst_cursor_t *c, unsigned flags)
     sst_put_bool(c, mtram_i2c.busy);
     sst_put_u32(c, mtram_i2c.due);
     sst_put_u8(c, mtram_i2c.status);
+    sst_put_bool(c, mtram_oled.open);
+    sst_put(c, mtram_oled.block, sizeof mtram_oled.block);
+    sst_put_u16(c, mtram_oled.off);
+    sst_put_u32(c, mtram_oled.poll_due);
+    sst_put_u16(c, mtram_oled.known);
+    for (unsigned w = 0; w < MTRAM_OLED_WIDGETS; w++)
+    {
+        sst_put_u8(c, mtram_oled.taken[w]);
+        sst_put(c, mtram_oled.rec[w], MTRAM_OLED_WIDGET_SIZE);
+        sst_put_u16(c, mtram_oled.vu[w]);
+        sst_put_u32(c, mtram_oled.vu_due[w]);
+        sst_put_u8(c, mtram_oled.pos[w]);
+    }
+    sst_put_u8(c, mtram_oled.parts);
+    sst_put_bool(c, mtram_sh_on);
+    sst_put(c, mtram_sh_glass, sizeof mtram_sh_glass);
+}
+
+/* The service and the display; whether there is a display is the session's. */
+static bool mtram_oled_sst_load(sst_cursor_t *c, mtram_oled_t *o, bool *sh_on, uint8_t *glass)
+{
+    o->open = sst_get_bool(c);
+    sst_get(c, o->block, sizeof o->block);
+    o->off = sst_get_u16(c);
+    o->poll_due = sst_get_u32(c);
+    o->known = sst_get_u16(c);
+    for (unsigned w = 0; w < MTRAM_OLED_WIDGETS; w++)
+    {
+        o->taken[w] = sst_get_u8(c);
+        sst_get(c, o->rec[w], MTRAM_OLED_WIDGET_SIZE);
+        o->vu[w] = sst_get_u16(c);
+        o->vu_due[w] = sst_get_u32(c);
+        o->pos[w] = sst_get_u8(c);
+        if (o->pos[w] > OLED_POS_MAX)
+            return false;
+    }
+    o->parts = sst_get_u8(c);
+    *sh_on = sst_get_bool(c);
+    sst_get(c, glass, MTRAM_OLED_PAGES * MTRAM_OLED_COLS);
+    return o->off < MTRAM_BLOCK_SIZE;
 }
 
 /* The devices' line state and the line's job. Which devices are on the line
@@ -1042,6 +1315,9 @@ bool mtram_sst_load(sst_cursor_t *c, unsigned flags)
     mtram_ds_t ds[MTRAM_OW_DEVICES];
     mtram_ow_t ow;
     mtram_i2c_t i2c;
+    mtram_oled_t oled;
+    bool sh_on;
+    uint8_t glass[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
     sst_get(c, mtram_ext, sizeof mtram_ext);
     sst_get(c, active_map, sizeof active_map);
     sst_get(c, task_map, sizeof task_map);
@@ -1065,7 +1341,8 @@ bool mtram_sst_load(sst_cursor_t *c, unsigned flags)
     i2c.busy = sst_get_bool(c);
     i2c.due = sst_get_u32(c);
     i2c.status = sst_get_u8(c);
-    if (!sst_ok(c) || !ow_valid || !mtram_map_valid(active_map) ||
+    bool oled_valid = mtram_oled_sst_load(c, &oled, &sh_on, glass);
+    if (!sst_ok(c) || !ow_valid || !oled_valid || !mtram_map_valid(active_map) ||
         active_task >= MTRAM_TASKS || edit_task >= MTRAM_TASKS ||
         knock_pos > sizeof mtram_knock_prefix || queue_count > MTRAM_QUEUE_LEN)
         return false;
@@ -1094,11 +1371,14 @@ bool mtram_sst_load(sst_cursor_t *c, unsigned flags)
     memcpy(mtram_ds, ds, sizeof mtram_ds);
     mtram_ow = ow;
     mtram_i2c = i2c;
+    mtram_oled = oled;
+    mtram_sh_on = sh_on;
+    memcpy(mtram_sh_glass, glass, sizeof mtram_sh_glass);
     return true;
 }
 
 #define MTRAM_SST(X)                                                        \
-    X(FN, mtram_sst_save, mtram_sst_load, MTRAM_SST_SIZE, 5)                \
+    X(FN, mtram_sst_save, mtram_sst_load, MTRAM_SST_SIZE, 6)                \
     X(IN_FN, mtram_ext)                                                     \
     X(IN_FN, mtram_active_map)                                              \
     X(IN_FN, mtram_task_map)                                                \
@@ -1116,6 +1396,10 @@ bool mtram_sst_load(sst_cursor_t *c, unsigned flags)
     X(IN_FN, mtram_ds)                                                      \
     X(IN_FN, mtram_ow)                                                      \
     X(IN_FN, mtram_i2c)                                                     \
+    X(IN_FN, mtram_oled)                                                    \
+    X(IN_FN, mtram_sh_on)                                                   \
+    X(IN_FN, mtram_sh_glass)                                                \
+    X(SKIP, mtram_oled_attached, "a session's mtRAM setting")               \
     X(SKIP, mtram_slot, "the load rebuilds it from the active map")         \
     X(SKIP, mtram_on, "a session's mtRAM setting")                          \
     X(SKIP, mtram_temp, "a session's mtRAM setting")                        \

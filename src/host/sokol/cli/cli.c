@@ -76,7 +76,7 @@ enum
     OPT_INSTALL, OPT_SAVE_DIR, OPT_BGCOLOR, OPT_PHI2, OPT_CP, OPT_MEMSEED, OPT_MEMFILL,
     OPT_MUTE, OPT_DEBUG, OPT_DAP, OPT_CREDITS, OPT_VERSION, OPT_INI,
     OPT_CRC, OPT_HEADLESS, OPT_STDIN, OPT_ASPECT, OPT_MTRAM, OPT_MTRAM_TEMP,
-    OPT_MTRAM_DELAY, OPT_MTRAM_DS18B20, OPT_DRIVE, OPT_NO_MIRROR,
+    OPT_MTRAM_DELAY, OPT_MTRAM_DS18B20, OPT_MTRAM_OLED, OPT_DRIVE, OPT_NO_MIRROR,
 };
 static const struct option longopts[] = {
     {"help",         no_argument,       NULL, OPT_HELP},
@@ -106,6 +106,7 @@ static const struct option longopts[] = {
     {"mtram-temp",   required_argument, NULL, OPT_MTRAM_TEMP},
     {"mtram-delay",  required_argument, NULL, OPT_MTRAM_DELAY},
     {"mtram-ds18b20", required_argument, NULL, OPT_MTRAM_DS18B20},
+    {"mtram-oled",   no_argument,       NULL, OPT_MTRAM_OLED},
     {"drive",        required_argument, NULL, OPT_DRIVE},
     {"no-mirror",    no_argument,       NULL, OPT_NO_MIRROR},
     {NULL, 0, NULL, 0},
@@ -176,6 +177,9 @@ void cli_usage(FILE *out, const char *argv0)
             "  --mtram-ds18b20 <C>       a DS18B20 at that temperature on its 1-Wire\n"
             "                            line (-55 to 125); repeatable, up to 8, found\n"
             "                            in the order given (default: an empty line)\n"
+            "  --mtram-oled              an SH1106 at $3C on its I2C bus for its OLED\n"
+            "                            service, shown in the debugger's mtRAM OLED\n"
+            "                            window (default: none, OPEN finds no device)\n"
             "  -- <args...>              pass the remaining words to the ROM as argv[1..]\n",
             argv0);
 }
@@ -378,6 +382,7 @@ int cli_parse_args(int argc, char **argv, cli_options *o)
             o->mtram_ds18b20[o->n_mtram_ds18b20++] = t;
             break;
         }
+        case OPT_MTRAM_OLED: o->mtram_oled = true; break;
         case OPT_MUTE: o->mute = true; break;
         case OPT_DEBUG: o->debug = true; break;
         case OPT_DAP: o->dap = true; break;

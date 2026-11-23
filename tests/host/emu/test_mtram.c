@@ -10,6 +10,7 @@
  */
 
 #include "core/wdc/mtram.h"
+#include "core/wdc/oled_render.h"
 #include "core/wdc/phi2.h"
 #include "core/wdc/sram.h"
 #include "utest.h"
@@ -290,7 +291,7 @@ UTEST(mtram, the_info_block_says_what_answers)
     ASSERT_EQ(rd(MTRAM_REG_INFO_VREG), 0);
     ASSERT_EQ(rd(MTRAM_REG_INFO_SETTLE), 0xFF);
     ASSERT_EQ(rd(MTRAM_REG_INFO_GUARD), 0xFF);
-    ASSERT_EQ(rd(MTRAM_REG_INFO_OPT_B), MTRAM_INFO_B_EMULATOR | MTRAM_INFO_B_I2C);
+    ASSERT_EQ(rd(MTRAM_REG_INFO_OPT_B), MTRAM_INFO_B_EMULATOR | MTRAM_INFO_B_I2C | MTRAM_INFO_B_OLED);
     ASSERT_EQ(rd(MTRAM_REG_INFO_OPT_A), 0xD7);
     uint8_t month = rd(MTRAM_REG_INFO_DATE + 1);
     uint8_t day = rd(MTRAM_REG_INFO_DATE + 2);
@@ -845,6 +846,227 @@ UTEST(mtram, a_savestate_carries_a_measurement)
     ASSERT_TRUE(ow_wait(MTRAM_REG_DS_CTRL) > 0);
     ASSERT_EQ(rd(MTRAM_REG_DS_COUNT), 2);
     ASSERT_EQ(reg16(MTRAM_REG_DS_TEMP + 2), 2500);
+}
+
+/* The OLED service, its area at $F700: block 30 from offset $700, into
+ * block 31, as board-tests/src/oled_test.s has it. */
+
+#define AREA 0xF700u
+
+static uint8_t *area(unsigned k)
+{
+    return &sram[AREA + k];
+}
+
+static uint8_t *record(unsigned w)
+{
+    return area(MTRAM_OLED_A_WIDGET + w * MTRAM_OLED_WIDGET_SIZE);
+}
+
+/* The magic, the version, every record none, every counter 0. */
+static void area_clear(void)
+{
+    memset(area(0), 0, MTRAM_OLED_AREA_SIZE);
+    memcpy(area(0), "OLED", 4);
+    *area(4) = MTRAM_OLED_VERSION;
+}
+
+/* Record w written as a program does: its counter odd, then even. */
+static void widget(unsigned w, const uint8_t *rec, unsigned n)
+{
+    ++*area(MTRAM_OLED_A_GEN + w);
+    memcpy(record(w), rec, n);
+    ++*area(MTRAM_OLED_A_GEN + w);
+}
+
+static uint8_t oled_op(uint8_t op, uint8_t addr, unsigned *took)
+{
+    wr(MTRAM_REG_XFER_ADDR, addr);
+    wr(MTRAM_REG_XFER_BUF, AREA >> MTRAM_BLOCK_SHIFT);
+    wr(MTRAM_REG_XFER_BUF + 1, (AREA >> MTRAM_BLOCK_SHIFT) + 1);
+    wr(MTRAM_REG_XFER_BUF + 2, AREA & 0xFF);
+    wr(MTRAM_REG_XFER_BUF + 3, (AREA >> 8) & 7);
+    wr(MTRAM_REG_XFER_CTRL, op);
+    *took = ow_wait(MTRAM_REG_XFER_CTRL);
+    return *took ? rd(MTRAM_REG_XFER_STATUS) : 0xEE;
+}
+
+static void oled_fresh(bool display)
+{
+    phi2_set_khz_run(OW_KHZ);
+    mtram_set_oled(display);
+    fresh(0);
+    area_clear();
+}
+
+/* What the glass must show for the records 0 to n - 1, each meter's needle
+ * at pos, drawn by the module's own renderer. */
+static void expect_picture(uint8_t *fb, unsigned n, uint8_t pos)
+{
+    memset(fb, 0, MTRAM_OLED_PAGES * MTRAM_OLED_COLS);
+    for (unsigned w = 0; w < n; w++)
+    {
+        uint8_t r[MTRAM_OLED_WIDGET_SIZE];
+        oled_rect_t rect;
+        memcpy(r, record(w), sizeof r);
+        oled_normalize(r);
+        if (!oled_rect(r, &rect))
+            continue;
+        for (unsigned p = 0; p < rect.pages; p++)
+            for (unsigned c = 0; c < rect.cols; c++)
+                fb[(rect.page + p) * MTRAM_OLED_COLS + rect.x + c] = oled_column(r, p, c);
+        if (r[OLED_R_TYPE] == MTRAM_OLED_W_METER)
+        {
+            oled_line_t line;
+            oled_line_start(&line, pos);
+            while (!oled_line_step(&line, fb, &rect, 1000))
+                ;
+        }
+    }
+}
+
+static const uint8_t text_hi[] = {MTRAM_OLED_W_TEXT, 5, 0, 4, 0, 0, 0, 0, 'H', 'I', 0};
+
+UTEST(mtram, the_oled_service_checks_its_area_and_the_display)
+{
+    unsigned took;
+    oled_fresh(true);
+    *area(4) = MTRAM_OLED_VERSION + 1;
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), MTRAM_OLED_ST_AREA);
+    area_clear();
+    *area(0) = 'X';
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), MTRAM_OLED_ST_AREA);
+    area_clear();
+    /* The display answers at $3C alone. */
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3D, &took), MTRAM_I2C_ST_ADDR_NACK);
+    ASSERT_TRUE(took >= 25 && took < 33);
+    /* Closed, CLOSE answers 0. */
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_CLOSE, 0, &took), 0);
+    uint8_t glass[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    ASSERT_FALSE(mtram_dbg_oled(glass));
+
+    /* No display: the service is there, and finds none. */
+    oled_fresh(false);
+    ASSERT_EQ(rd(MTRAM_REG_INFO_OPT_B) & MTRAM_INFO_B_OLED, MTRAM_INFO_B_OLED);
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), MTRAM_I2C_ST_ADDR_NACK);
+}
+
+UTEST(mtram, the_oled_service_draws_what_changes_and_closes)
+{
+    unsigned took;
+    uint8_t glass[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    uint8_t want[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    oled_fresh(true);
+    widget(0, text_hi, sizeof text_hi);
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), 0);
+    ASSERT_TRUE(took >= 590 && took < 620);
+    /* The display goes on at the first poll, 10 ms after the answer. */
+    ASSERT_FALSE(mtram_dbg_oled(glass));
+    idle(10100);
+    ASSERT_TRUE(mtram_dbg_oled(glass));
+    expect_picture(want, 1, 0);
+    ASSERT_EQ(memcmp(glass, want, sizeof want), 0);
+    ASSERT_EQ(*area(MTRAM_OLED_A_PARTS), 16);
+    ASSERT_EQ(*area(MTRAM_OLED_A_STATUS), 0);
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), MTRAM_OLED_ST_BUSY);
+
+    /* A record whose counter is odd is not taken; even again, it is, and
+     * only its part goes: page 5's left half. */
+    ++*area(MTRAM_OLED_A_GEN + 0);
+    record(0)[MTRAM_OLED_R_VALUE + 1] = 'O';
+    idle(10000);
+    ASSERT_TRUE(mtram_dbg_oled(glass));
+    ASSERT_EQ(memcmp(glass, want, sizeof want), 0);
+    ++*area(MTRAM_OLED_A_GEN + 0);
+    idle(10000);
+    mtram_dbg_oled(glass);
+    expect_picture(want, 1, 0);
+    ASSERT_EQ(memcmp(glass, want, sizeof want), 0);
+    ASSERT_EQ(*area(MTRAM_OLED_A_PARTS), 17);
+
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_CLOSE, 0, &took), 0);
+    ASSERT_TRUE(took >= 65 && took < 75);
+    ASSERT_FALSE(mtram_dbg_oled(glass));
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), 0);
+}
+
+UTEST(mtram, the_oled_service_smooths_a_meter)
+{
+    unsigned took;
+    uint8_t glass[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    uint8_t want[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    /* L, a step every 10 ms, full at 100, the level there. */
+    const uint8_t meter[] = {MTRAM_OLED_W_METER, 0, 0, 0, 'L', 10, 100, 0, 100, 0};
+    oled_fresh(true);
+    widget(0, meter, sizeof meter);
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), 0);
+    idle(10100);
+    mtram_dbg_oled(glass);
+    expect_picture(want, 1, 0);
+    ASSERT_EQ(memcmp(glass, want, sizeof want), 0);
+    /* Half the way each step: 50 after the first, 48 of 48 at 98 and on. */
+    idle(10000);
+    mtram_dbg_oled(glass);
+    expect_picture(want, 1, oled_vu_pos(50, 100));
+    ASSERT_EQ(memcmp(glass, want, sizeof want), 0);
+    idle(100000);
+    mtram_dbg_oled(glass);
+    expect_picture(want, 1, OLED_POS_MAX);
+    ASSERT_EQ(memcmp(glass, want, sizeof want), 0);
+}
+
+UTEST(mtram, a_reset_or_a_lost_area_closes_the_oled_service)
+{
+    unsigned took;
+    uint8_t glass[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    oled_fresh(true);
+    widget(0, text_hi, sizeof text_hi);
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), 0);
+    idle(10100);
+    ASSERT_TRUE(mtram_dbg_oled(glass));
+    knock('-');
+    ASSERT_FALSE(mtram_dbg_oled(glass));
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), 0);
+    idle(10100);
+    ASSERT_TRUE(mtram_dbg_oled(glass));
+    mtram_resb(true);
+    mtram_resb(false);
+    ASSERT_FALSE(mtram_dbg_oled(glass));
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), 0);
+    idle(10100);
+    *area(1) = 0;
+    idle(10000);
+    ASSERT_FALSE(mtram_dbg_oled(glass));
+    area_clear();
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), 0);
+}
+
+UTEST(mtram, a_savestate_carries_the_oled_service)
+{
+    static uint8_t blob[MTRAM_SST_SIZE];
+    unsigned took;
+    uint8_t glass[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    uint8_t want[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+    oled_fresh(true);
+    widget(0, text_hi, sizeof text_hi);
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), 0);
+    idle(10100);
+    sst_cursor_t c = {blob, blob + sizeof blob, false};
+    mtram_sst_save(&c, 0);
+    ASSERT_TRUE(sst_ok(&c));
+    ASSERT_TRUE(c.at == c.end);
+
+    oled_fresh(true);
+    ASSERT_FALSE(mtram_dbg_oled(glass));
+    c = (sst_cursor_t){blob, blob + sizeof blob, false};
+    ASSERT_TRUE(mtram_sst_load(&c, 0));
+    widget(0, text_hi, sizeof text_hi);
+    ASSERT_TRUE(mtram_dbg_oled(glass));
+    expect_picture(want, 1, 0);
+    ASSERT_EQ(memcmp(glass, want, sizeof want), 0);
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_OPEN, 0x3C, &took), MTRAM_OLED_ST_BUSY);
+    ASSERT_EQ(oled_op(MTRAM_OLED_OP_CLOSE, 0, &took), 0);
+    ASSERT_TRUE(took >= 65 && took < 75);
 }
 
 UTEST(mtram, off_is_the_plain_machine)

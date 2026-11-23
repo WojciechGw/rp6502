@@ -56,6 +56,7 @@ typedef struct
     bool have_mtram_delay;
     double mtram_ds18b20[8]; /* --mtram-ds18b20, MTRAM_OW_DEVICES of them */
     int n_mtram_ds18b20;
+    bool mtram_oled; /* --mtram-oled: an SH1106 for its OLED service */
     char **rom_args; /* the words after "--"; NULL when none was given */
     int n_rom_args;
 } cli_options;

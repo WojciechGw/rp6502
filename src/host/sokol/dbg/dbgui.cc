@@ -88,6 +88,7 @@ static bool g_inited;
 static bool g_control_open = false;  /* the native "Debug Control" window */
 static bool g_credits_open = false;  /* the native "Credits" about box */
 static bool g_rom_help_open = false; /* the loaded ROM's "help" asset viewer */
+static bool g_oled_open = false;     /* the mtRAM OLED service's SH1106 */
 static float g_menu_h;              /* main-menu-bar height in ImGui points (see dbgui_menu_height) */
 
 /* UI scale. Native ProggyClean is DBGUI_FONT_BASE px; the Options menu offers these
@@ -283,6 +284,40 @@ static void memedit_write(int layer, uint16_t addr, uint8_t data, void *user)
         mem_poke(addr, data);
         break;
     }
+}
+
+/* The SH1106 of the mtRAM OLED service (--mtram-oled): its 128x64 glass, a
+ * pixel a square of 3 points, lit on black while the display is on. */
+static void draw_oled(void)
+{
+    if (!g_oled_open || !mtram_on)
+        return;
+    const float px = 3.0f;
+    if (ImGui::Begin("mtRAM OLED", &g_oled_open, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        static uint8_t glass[MTRAM_OLED_PAGES * MTRAM_OLED_COLS];
+        const bool on = mtram_dbg_oled(glass);
+        ImVec2 o = ImGui::GetCursorScreenPos();
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(o, ImVec2(o.x + MTRAM_OLED_COLS * px, o.y + MTRAM_OLED_PAGES * 8 * px),
+                          IM_COL32(0, 0, 0, 255));
+        if (on)
+            for (int page = 0; page < MTRAM_OLED_PAGES; page++)
+                for (int x = 0; x < MTRAM_OLED_COLS; x++)
+                {
+                    uint8_t b = glass[page * MTRAM_OLED_COLS + x];
+                    for (int bit = 0; bit < 8; bit++)
+                        if (b >> bit & 1)
+                        {
+                            ImVec2 p(o.x + x * px, o.y + (page * 8 + bit) * px);
+                            dl->AddRectFilled(p, ImVec2(p.x + px, p.y + px),
+                                              IM_COL32(120, 220, 255, 255));
+                        }
+                }
+        ImGui::Dummy(ImVec2(MTRAM_OLED_COLS * px, MTRAM_OLED_PAGES * 8 * px));
+        ImGui::TextUnformatted(on ? "SH1106 $3C on" : "off: no OPEN, or no --mtram-oled");
+    }
+    ImGui::End();
 }
 
 /* The native control window: run state + step/continue/pause + breakpoints, all
@@ -505,6 +540,7 @@ static void dbgui_collect_settings(void)
     ui_settings_add(&g_settings, "Debug Control", g_control_open);
     ui_settings_add(&g_settings, "Credits", g_credits_open);
     ui_settings_add(&g_settings, "ROM Help", g_rom_help_open);
+    ui_settings_add(&g_settings, "mtRAM OLED", g_oled_open);
 }
 
 /* A bit signature of every window's open flag, for cheap per-frame change
@@ -548,6 +584,7 @@ static void chips_ini_applyall(ImGuiContext *, ImGuiSettingsHandler *)
     g_control_open = ui_settings_isopen(&g_settings, "Debug Control");
     g_credits_open = ui_settings_isopen(&g_settings, "Credits");
     g_rom_help_open = ui_settings_isopen(&g_settings, "ROM Help");
+    g_oled_open = ui_settings_isopen(&g_settings, "mtRAM OLED");
 }
 static void chips_ini_writeall(ImGuiContext *, ImGuiSettingsHandler *handler, ImGuiTextBuffer *buf)
 {
@@ -674,6 +711,7 @@ static void dbgui_draw_menu(void)
             ImGui::MenuItem("MOS 65C22 (VIA)", nullptr, &g_viawin.open);
             ImGui::MenuItem("RP6502 (RIA)", nullptr, &g_ria.open);
             ImGui::MenuItem("mtRAM", nullptr, &g_mtram.open, mtram_on);
+            ImGui::MenuItem("mtRAM OLED", nullptr, &g_oled_open, mtram_on);
             ImGui::MenuItem("Audio", nullptr, &g_audio.open);
             ImGui::EndMenu();
         }
@@ -1153,6 +1191,7 @@ void dbgui_draw(void)
     ui_ria_draw(&g_ria);
     if (mtram_on)
         ui_mtram_draw(&g_mtram);
+    draw_oled();
 
     /* dbg.c is the authoritative run/stop engine + EXEC breakpoint store (shared
      * with the DAP adapter); ui_dbg's gutter/toolbar/hotkeys are a front-end

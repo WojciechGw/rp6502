@@ -9,8 +9,8 @@
  * 2 KB blocks, mapped into the 6502's 32 slots through one of 16 task maps
  * and driven by its register window $FF00-$FF7F in the I/O page. Modelled
  * after its firmware built with SRAM_PHI2_SYNC, SRAM_RESET_DETECT=RESB,
- * SRAM_ONEWIRE, SRAM_I2C with no device on the bus and the legacy knock
- * protocol, on a board whose VIA is decoded to $FFD0-$FFDF.
+ * SRAM_ONEWIRE, SRAM_I2C with no device on the bus, SRAM_OLED and the legacy
+ * knock protocol, on a board whose VIA is decoded to $FFD0-$FFDF.
  * Blocks 0-31 are sram[], so the identity map is the plain machine, and the
  * window's bytes are block 31's.
  */
@@ -79,6 +79,43 @@
 #define MTRAM_I2C_ST_DATA_NACK 0x02
 #define MTRAM_I2C_ST_TIMEOUT 0x04
 #define MTRAM_I2C_ST_ABORT 0x08
+/* The OLED service of SRAM_OLED (docs/OLED_SERVICE_EN.md in the module's
+ * repository): OLED_OP_OPEN with the SH1106's address in XFER_ADDR, the
+ * area's block, the block after it and its offset in the first in BUF 0-3;
+ * OLED_OP_CLOSE with none. The area, OLED_AREA_SIZE bytes in the 6502's
+ * memory: the magic "OLED", OLED_VERSION, STATUS, PARTS and DROPS, which the
+ * module writes, a change counter for each widget, then the widgets'
+ * records, each a type, page, x, width, four parameters and the value. */
+#define MTRAM_OLED_OP_OPEN 0x20
+#define MTRAM_OLED_OP_CLOSE 0x21
+#define MTRAM_OLED_ST_DEVICE 0x10
+#define MTRAM_OLED_ST_BUSY 0x20
+#define MTRAM_OLED_ST_AREA 0x80
+#define MTRAM_OLED_VERSION 1
+#define MTRAM_OLED_AREA_SIZE 544
+#define MTRAM_OLED_WIDGETS 16
+#define MTRAM_OLED_WIDGET_SIZE 32
+#define MTRAM_OLED_A_STATUS 5
+#define MTRAM_OLED_A_PARTS 6
+#define MTRAM_OLED_A_DROPS 7
+#define MTRAM_OLED_A_GEN 8
+#define MTRAM_OLED_A_WIDGET 32
+#define MTRAM_OLED_R_VALUE 8
+#define MTRAM_OLED_W_NONE 0
+#define MTRAM_OLED_W_TEXT 1
+#define MTRAM_OLED_W_METER 2
+#define MTRAM_OLED_W_BAR 3
+#define MTRAM_OLED_W_ICON 4
+#define MTRAM_OLED_I_PLAY 0
+#define MTRAM_OLED_I_PAUSE 1
+#define MTRAM_OLED_I_LOOP 2
+#define MTRAM_OLED_I_SHUFFLE 3
+#define MTRAM_OLED_I_NONE 0xFF
+/* The SH1106 a session can put on the bus, for the service alone: the
+ * mailbox's own I2C operations still find the bus empty. */
+#define MTRAM_OLED_ADDR 0x3C
+#define MTRAM_OLED_COLS 128
+#define MTRAM_OLED_PAGES 8
 /* DS18B20 a session can put on the line, and the range they measure. */
 #define MTRAM_OW_DEVICES 8
 #define MTRAM_DS_TEMP_MIN_C -55.0
@@ -105,6 +142,7 @@
 #define MTRAM_INFO_A_SPARSE 0x40
 #define MTRAM_INFO_A_ONEWIRE 0x80
 #define MTRAM_INFO_B_I2C 0x08
+#define MTRAM_INFO_B_OLED 0x10
 #define MTRAM_INFO_B_EMULATOR 0x80
 /* "mtR", which open bus cannot read as. */
 #define MTRAM_REG_SIGNATURE 0xFF7D
@@ -122,6 +160,9 @@ void mtram_set_delay(uint32_t cycles);
 /* The DS18B20 on the 1-Wire line, n of them at most MTRAM_OW_DEVICES, found
  * by a search in the order given; none leaves the line empty. */
 void mtram_set_ds18b20(const double *celsius, unsigned n);
+/* An SH1106 at MTRAM_OLED_ADDR for the OLED service, or none: the service is
+ * there either way, and without the display OPEN finds no device. */
+void mtram_set_oled(bool on);
 
 /* The ext blocks get the fill sram_init gives sram[]. */
 void mtram_init_memory(bool random, uint8_t value, uint32_t seed);
@@ -153,6 +194,9 @@ typedef struct
 } mtram_dbg_t;
 void mtram_dbg_get(mtram_dbg_t *out);
 const uint8_t *mtram_dbg_block(uint8_t block);
+/* The SH1106's glass, MTRAM_OLED_PAGES pages of MTRAM_OLED_COLS columns, a
+ * byte a column, row 0 bit 0, into glass: true while the display is on. */
+bool mtram_dbg_oled(uint8_t *glass);
 
 /* Each device's line state, then the line's job, its waiting requests, the
  * mailbox search's place and the results the job publishes when it ends. */
@@ -160,9 +204,15 @@ const uint8_t *mtram_dbg_block(uint8_t block);
                            2 + MTRAM_XFER_BUF_MAX)
 /* The I2C transaction: whether there is one, the cycle it ends, its STATUS. */
 #define MTRAM_I2C_SST_SIZE (1 + 4 + 1)
+/* The OLED service: open, the area's blocks and offset, the next poll, the
+ * records taken, and for each its counter, record, meter average, next step
+ * and needle; PARTS; the SH1106: on, and its glass. */
+#define MTRAM_OLED_SST_SIZE (1 + 2 + 2 + 4 + 2 +                                             \
+                             MTRAM_OLED_WIDGETS * (1 + MTRAM_OLED_WIDGET_SIZE + 2 + 4 + 1) + \
+                             1 + 1 + MTRAM_OLED_PAGES * MTRAM_OLED_COLS)
 #define MTRAM_SST_SIZE ((MTRAM_BLOCKS - MTRAM_SLOTS) * MTRAM_BLOCK_SIZE + MTRAM_SLOTS + \
                       MTRAM_TASKS * MTRAM_SLOTS + 6 + 8 + 3 + MTRAM_QUEUE_LEN * 7 +   \
-                      MTRAM_OW_SST_SIZE + MTRAM_I2C_SST_SIZE)
+                      MTRAM_OW_SST_SIZE + MTRAM_I2C_SST_SIZE + MTRAM_OLED_SST_SIZE)
 void mtram_sst_save(sst_cursor_t *c, unsigned flags);
 bool mtram_sst_load(sst_cursor_t *c, unsigned flags);
 extern const sst_table_t mtram_sst;

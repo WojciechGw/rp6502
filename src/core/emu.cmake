@@ -48,6 +48,7 @@ add_library(emu_core STATIC
     ${RP6502_SRC}/core/com/rln.c
     ${RP6502_SRC}/core/wdc/bus.c
     ${RP6502_SRC}/core/wdc/mtram.c
+    ${RP6502_SRC}/core/wdc/oled_render.c
     ${RP6502_SRC}/core/wdc/phi2.c
     ${RP6502_SRC}/core/wdc/resb.c
     ${RP6502_SRC}/core/wdc/sram.c

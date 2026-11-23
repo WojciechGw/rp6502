@@ -110,6 +110,7 @@ foreach(_case
     "mtram_ds18b20_without_mtram;--mtram-ds18b20;20"
     "mtram_ds18b20_range;--mtram;--mtram-ds18b20;130"
     "mtram_ds18b20_too_many;--mtram;--mtram-ds18b20;1;--mtram-ds18b20;2;--mtram-ds18b20;3;--mtram-ds18b20;4;--mtram-ds18b20;5;--mtram-ds18b20;6;--mtram-ds18b20;7;--mtram-ds18b20;8;--mtram-ds18b20;9"
+    "mtram_oled_without_mtram;--mtram-oled"
     "drive_without_folder;--drive;MSC0"
     "drive_bad_name;--drive;C=."
     "drive_missing_folder;--drive;MSC0=no-such-folder"
