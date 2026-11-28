@@ -38,6 +38,7 @@ extern "C"
 #include "host/sokol/dbg/dbgui.h"        /* the C-callable entry points this TU defines */
 #include "host/sokol/dbg/dbgui_layout.h" /* ImGui-owned layout persistence (file side) */
 #include "host/sokol/app/app.h"
+#include "host/sokol/app/evq_machine.h"
 #include "host/sokol/app/gfx.h"      /* window-scale presets */
 #include "host/sokol/app/run.h"      /* run_machine_ns */
 #include "osal/os.h"
@@ -356,21 +357,21 @@ static void draw_control(void)
             dbg_request_pause();
 
         ImGui::Separator();
-        ImGui::BeginDisabled(!app_has_boot());
+        ImGui::BeginDisabled(!machine_has_boot());
         if (ImGui::Button("Reset (warm)"))
-            app_reset(false);
+            machine_restart(false);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("RESB, then the program from the command line again,\n"
                               "over RAM as it is");
         ImGui::SameLine();
         if (ImGui::Button("Reset (cold)"))
-            app_reset(true);
+            machine_restart(true);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("A power cycle: RAM and XRAM filled again, then the\n"
                               "program from the command line");
         ImGui::SameLine();
         if (ImGui::Button("Break"))
-            app_break();
+            machine_break();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("Stop the program and go back to its launcher, or\n"
                               "without one start the program from the command line again");
